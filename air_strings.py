@@ -11,6 +11,8 @@ import mediapipe as mp
 import numpy as np
 import sounddevice as sd
 
+from trumpet import Trumpet
+
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
              "hand_landmarker/float16/1/hand_landmarker.task")
 MODEL_PATH = Path(__file__).with_name("hand_landmarker.task")
@@ -19,6 +21,9 @@ SR = 44100
 # Pentatonica di Mi minore, dal grave all'acuto (Hz)
 SCALE = [82.4, 98.0, 110.0, 123.5, 146.8, 164.8, 196.0, 220.0,
          246.9, 293.7, 329.6, 392.0, 440.0]
+FACE_URL = ("https://storage.googleapis.com/mediapipe-models/face_detector/"
+            "blaze_face_short_range/float16/1/blaze_face_short_range.tflite")
+FACE_PATH = Path(__file__).with_name("blaze_face.tflite")
 MAX_STRINGS = 6
 PINCH_ON, PINCH_OFF = 0.30, 0.45  # isteresi, relativa alla dimensione della mano
 
@@ -68,6 +73,8 @@ class Mixer:
                       + [cymbal_sound(d) for d in (2.0, 3.5)])
         self.voices = []  # [indice_nota, posizione]
         self.lock = threading.Lock()
+        self.horn_freq = 0.0  # 0 = tromba muta
+        self.horn_last, self.horn_phase, self.horn_amp = 440.0, 0.0, 0.0
 
     def play(self, i):
         with self.lock:
@@ -81,6 +88,16 @@ class Mixer:
                 mix[:len(chunk)] += chunk
                 v[1] += frames
             self.voices = [v for v in self.voices if v[1] < len(self.notes[v[0]])]
+        target = 1.0 if self.horn_freq else 0.0
+        if target or self.horn_amp > 1e-3:
+            self.horn_last = self.horn_freq or self.horn_last
+            step = 2 * np.pi * self.horn_last / SR
+            phase = self.horn_phase + step * np.arange(frames)
+            self.horn_phase = (self.horn_phase + step * frames) % (2 * np.pi)
+            end = self.horn_amp + (target - self.horn_amp) * min(1.0, frames / (SR * 0.03))
+            tone = sum(np.sin(k * phase) / k ** 0.8 for k in range(1, 8))
+            mix += (tone * np.linspace(self.horn_amp, end, frames) * 0.3).astype(np.float32)
+            self.horn_amp = end
         outdata[:, 0] = np.clip(mix * 0.35, -1, 1)
 
 
@@ -94,6 +111,7 @@ def crosses(p, q, a, b):
     """True se il movimento p->q attraversa la corda a-b."""
     def side(o, u, v):
         return (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
+    a, b = a - (b - a) * 0.05, b + (b - a) * 0.05  # corda un po' più lunga
     return side(a, b, p) * side(a, b, q) < 0 and side(p, q, a) * side(p, q, b) < 0
 
 
@@ -123,7 +141,7 @@ def shape_from_trace(trace, diagonal):
 
 def strikes(prev, tip, pad):
     """True se il dito entra dall'alto nella superficie di tamburo o piatto."""
-    if tip[1] - prev[1] < 6:  # serve un movimento verso il basso
+    if tip[1] - prev[1] < 3:  # serve un movimento verso il basso
         return False
     def inside(p):
         d = (p - pad["center"]) / (pad["rx"], pad["ry"])
@@ -146,7 +164,7 @@ def pinch_ratio(pts):
 
 class Smoother:
     """Filtro One Euro: toglie il tremolio a mano ferma, resta pronto se si muove."""
-    def __init__(self, min_cutoff=1.5, beta=0.02):
+    def __init__(self, min_cutoff=1.5, beta=0.06):
         self.min_cutoff, self.beta = min_cutoff, beta
         self.prev = []  # (punti, velocità, istante)
 
@@ -252,7 +270,7 @@ class Instrument:
             self.blocked = False
 
         tips = [h[8] for h, f in zip(hands, fists)
-                if not f and pinch_ratio(h) >= PINCH_OFF]
+                if not f and pinch_ratio(h) >= PINCH_ON]
         for tip in tips:
             if not self.tips or now < self.ready_at:
                 break
@@ -315,12 +333,28 @@ class Instrument:
                     (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
 
 
-def ensure_model():
-    if not MODEL_PATH.exists():
-        print("Scarico il modello delle mani (solo al primo avvio)...")
-        tmp = MODEL_PATH.with_suffix(".part")
-        urllib.request.urlretrieve(MODEL_URL, tmp)
-        tmp.replace(MODEL_PATH)
+def ensure_model(url, path):
+    if not path.exists():
+        print(f"Scarico {path.name} (solo al primo avvio)...")
+        tmp = path.with_suffix(".part")
+        urllib.request.urlretrieve(url, tmp)
+        tmp.replace(path)
+
+
+def open_audio(callback):
+    """Su Windows prova WASAPI, con meno ritardo del driver predefinito."""
+    options = dict(samplerate=SR, channels=1, dtype="float32",
+                   latency="low", callback=callback)
+    if sys.platform == "win32":
+        for api in sd.query_hostapis():
+            if "WASAPI" in api["name"] and api["default_output_device"] >= 0:
+                try:
+                    return sd.OutputStream(
+                        device=api["default_output_device"],
+                        extra_settings=sd.WasapiSettings(auto_convert=True), **options)
+                except sd.PortAudioError as error:
+                    print("WASAPI non disponibile:", error)
+    return sd.OutputStream(**options)
 
 
 def main():
@@ -328,7 +362,8 @@ def main():
     parser.add_argument("--camera", type=int, default=0, help="indice della webcam")
     args = parser.parse_args()
 
-    ensure_model()
+    ensure_model(MODEL_URL, MODEL_PATH)
+    ensure_model(FACE_URL, FACE_PATH)
     backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
     cap = cv2.VideoCapture(args.camera, backend)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -343,6 +378,11 @@ def main():
         running_mode=vision.RunningMode.VIDEO,
         num_hands=2)
 
+    face_options = vision.FaceDetectorOptions(
+        base_options=mp.tasks.BaseOptions(model_asset_buffer=FACE_PATH.read_bytes()),
+        running_mode=vision.RunningMode.VIDEO)
+    trumpet = Trumpet()
+
     mixer = Mixer()
     instrument = Instrument(mixer)
     smoother = Smoother()
@@ -350,8 +390,8 @@ def main():
     last_ms = -1
 
     with vision.HandLandmarker.create_from_options(options) as detector, \
-            sd.OutputStream(samplerate=SR, channels=1, dtype="float32",
-                            latency="low", callback=mixer.callback):
+            vision.FaceDetector.create_from_options(face_options) as faces, \
+            open_audio(mixer.callback):
         while True:
             ok, frame = cap.read()
             if not ok:
@@ -361,13 +401,22 @@ def main():
             now = time.monotonic()
             last_ms = max(last_ms + 1, int((now - start) * 1000))
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            result = detector.detect_for_video(
-                mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), last_ms)
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            result = detector.detect_for_video(image, last_ms)
+            found = faces.detect_for_video(image, last_ms).detections
+            if found:
+                mouth = found[0].keypoints[3]
+                trumpet.set_face(np.array((mouth.x * w, mouth.y * h)),
+                                 found[0].bounding_box.width, now)
             hands = [np.array([(p.x * w, p.y * h) for p in hand])
                      for hand in result.hand_landmarks]
             hands = smoother(hands, now)
-            instrument.update(hands, float(np.hypot(w, h)), now)
+            free_hands = trumpet.update(hands, now)
+            mixer.horn_freq = trumpet.freq
+            instrument.update(free_hands, float(np.hypot(w, h)), now)
             instrument.draw(frame, hands, now)
+            cv2.putText(frame, trumpet.label, (15, 70), cv2.FONT_HERSHEY_SIMPLEX,
+                        1.0, (0, 220, 255), 2, cv2.LINE_AA)
             cv2.imshow("Air Strings", frame)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):

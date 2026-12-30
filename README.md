@@ -18,5 +18,6 @@ Se si apre la webcam sbagliata: aggiungi `--camera 1`.
 - Pizzica con una mano sola e disegna un anello chiuso: tondo = tamburo, schiacciato = piatto. Più è grande, più il suono è grave.
 - Colpisci tamburo o piatto dall'alto con l'indice.
 - Tasto Z: annulla l'ultimo oggetto creato.
+- Tromba: pollice alla bocca e mignolo disteso. Piega indice, medio e anulare: nessuno=Do, indice=Re, medio=Mi, anulare=Fa, indice+medio=Sol, medio+anulare=La, indice+anulare=Si, tutti=Do alto. Allontana la mano per smettere.
 - Pugno per 1 secondo oppure tasto C: cancella tutto.
 - Q o Esc: esci.
