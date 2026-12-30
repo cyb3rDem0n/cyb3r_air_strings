@@ -21,3 +21,10 @@ Se si apre la webcam sbagliata: aggiungi `--camera 1`.
 - Tromba: pollice alla bocca e mignolo disteso. Piega indice, medio e anulare: nessuno=Do, indice=Re, medio=Mi, anulare=Fa, indice+medio=Sol, medio+anulare=La, indice+anulare=Si, tutti=Do alto. Allontana la mano per smettere.
 - Pugno per 1 secondo oppure tasto C: cancella tutto.
 - Q o Esc: esci.
+
+## Modalità (tasti 1, 2, 3)
+
+- 1: musica (corde, percussioni, tromba).
+- 2: ragnatele. Chiudi la mano e riaprila: la ragnatela parte nella direzione delle dita. Massimo 5, poi la più vecchia cade.
+- 3: pallone. Indice e medio verso il basso fanno le gambe: calcia la palla.
+- C cancella o rimette al centro la palla nella modalità attiva.

@@ -11,6 +11,7 @@ import mediapipe as mp
 import numpy as np
 import sounddevice as sd
 
+from games import Ball, Webs
 from trumpet import Trumpet
 
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
@@ -386,6 +387,12 @@ def main():
     mixer = Mixer()
     instrument = Instrument(mixer)
     smoother = Smoother()
+    def effect(name):
+        mixer.play({"web": CYMBAL + 1, "kick": DRUM}[name])
+
+    games = {"2": Webs(effect), "3": Ball(effect)}
+    mode = "1"
+    previous = time.monotonic()
     start = time.monotonic()
     last_ms = -1
 
@@ -411,19 +418,34 @@ def main():
             hands = [np.array([(p.x * w, p.y * h) for p in hand])
                      for hand in result.hand_landmarks]
             hands = smoother(hands, now)
-            free_hands = trumpet.update(hands, now)
-            mixer.horn_freq = trumpet.freq
-            instrument.update(free_hands, float(np.hypot(w, h)), now)
-            instrument.draw(frame, hands, now)
-            cv2.putText(frame, trumpet.label, (15, 70), cv2.FONT_HERSHEY_SIMPLEX,
-                        1.0, (0, 220, 255), 2, cv2.LINE_AA)
+            dt, previous = now - previous, now
+            if mode == "1":
+                free_hands = trumpet.update(hands, now)
+                mixer.horn_freq = trumpet.freq
+                instrument.update(free_hands, float(np.hypot(w, h)), now)
+                instrument.draw(frame, hands, now)
+                cv2.putText(frame, trumpet.label, (15, 70), cv2.FONT_HERSHEY_SIMPLEX,
+                            1.0, (0, 220, 255), 2, cv2.LINE_AA)
+            else:
+                mixer.horn_freq = 0.0
+                game = games[mode]
+                game.update(hands, (w, h), now, dt)
+                game.draw(frame, now)
+                help_text = {"2": "Chiudi e riapri la mano: ragnatela",
+                             "3": "Indice e medio in basso: calcia"}[mode]
+                cv2.putText(frame, help_text + " | C: cancella", (15, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.putText(frame, "1: musica  2: ragnatele  3: pallone  Q: esci", (15, h - 15),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
             cv2.imshow("Air Strings", frame)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
             if key == ord("c"):
-                instrument.clear()
-            if key == ord("z"):
+                (instrument if mode == "1" else games[mode]).clear()
+            if key in (ord("1"), ord("2"), ord("3")):
+                mode = chr(key)
+            if key == ord("z") and mode == "1":
                 instrument.undo()
 
     cap.release()
