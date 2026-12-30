@@ -127,7 +127,7 @@ def strikes(prev, tip, pad):
         return False
     def inside(p):
         d = (p - pad["center"]) / (pad["rx"], pad["ry"])
-        return d @ d <= 1
+        return d @ d <= 1.3  # un po' di tolleranza sul bordo
     if inside(prev):
         return False
     return any(inside(prev + (tip - prev) * t) for t in np.linspace(0.1, 1, 10))
@@ -144,6 +144,33 @@ def pinch_ratio(pts):
     return np.linalg.norm(pts[4] - pts[8]) / size
 
 
+class Smoother:
+    """Filtro One Euro: toglie il tremolio a mano ferma, resta pronto se si muove."""
+    def __init__(self, min_cutoff=1.5, beta=0.02):
+        self.min_cutoff, self.beta = min_cutoff, beta
+        self.prev = []  # (punti, velocità, istante)
+
+    def __call__(self, hands, now):
+        out, state, free = [], [], list(self.prev)
+        for pts in hands:
+            match = min(free, key=lambda s: np.linalg.norm(s[0][0] - pts[0]), default=None)
+            if match and now - match[2] < 0.2 and np.linalg.norm(match[0][0] - pts[0]) < 250:
+                free = [s for s in free if s is not match]
+                old, vel, t0 = match
+                dt = max(now - t0, 1e-3)
+                def alpha(cutoff):
+                    return 1 / (1 + 1 / (2 * np.pi * cutoff * dt))
+                vel = vel + alpha(1.0) * ((pts - old) / dt - vel)
+                speed = np.linalg.norm(vel, axis=1, keepdims=True)
+                pts = old + alpha(self.min_cutoff + self.beta * speed) * (pts - old)
+            else:
+                vel = np.zeros_like(pts)
+            out.append(pts)
+            state.append((pts, vel, now))
+        self.prev = state
+        return out
+
+
 class Instrument:
     def __init__(self, mixer):
         self.mixer = mixer
@@ -151,6 +178,7 @@ class Instrument:
         self.preview = None
         self.pads = []  # tamburi e piatti
         self.trace = []  # anello che si sta disegnando
+        self.count, self.count_at = 0, 0.0  # mani che pizzicano
         self.blocked = False  # niente disegno finché non si aprono le dita
         self.order = []  # per annullare l'ultimo oggetto
         self.tips = []  # posizioni degli indici nel frame precedente
@@ -182,9 +210,14 @@ class Instrument:
         else:
             self.fist_since = None
 
-        limit = PINCH_OFF if self.pinching else PINCH_ON
+        limit = PINCH_OFF if self.count else PINCH_ON
         pinched = [(h[4] + h[8]) / 2 for h, f in zip(hands, fists)
                    if not f and pinch_ratio(h) < limit]
+        # ignora i pizzichi persi per pochi fotogrammi
+        if len(pinched) < self.count and now - self.count_at < 0.12:
+            return
+        self.count, self.count_at = len(pinched), now
+
         if len(pinched) == 2:
             self.pinching = True
             self.blocked = True
@@ -312,6 +345,7 @@ def main():
 
     mixer = Mixer()
     instrument = Instrument(mixer)
+    smoother = Smoother()
     start = time.monotonic()
     last_ms = -1
 
@@ -331,6 +365,7 @@ def main():
                 mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), last_ms)
             hands = [np.array([(p.x * w, p.y * h) for p in hand])
                      for hand in result.hand_landmarks]
+            hands = smoother(hands, now)
             instrument.update(hands, float(np.hypot(w, h)), now)
             instrument.draw(frame, hands, now)
             cv2.imshow("Air Strings", frame)
