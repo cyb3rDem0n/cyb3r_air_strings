@@ -37,9 +37,35 @@ def karplus_strong(freq, seconds=2.0, decay=0.996):
     return out
 
 
+DRUM_FREQS = [70, 110, 170]  # tamburo grande, medio, piccolo
+DRUM = len(SCALE)             # indice del primo tamburo nel mixer
+CYMBAL = DRUM + len(DRUM_FREQS)
+
+
+def drum_sound(freq, seconds=0.6):
+    """Seno con intonazione che cala + breve colpo di rumore sulla pelle."""
+    t = np.arange(int(SR * seconds)) / SR
+    phase = 2 * np.pi * np.cumsum(freq * (1 + np.exp(-t * 30))) / SR
+    body = np.sin(phase) * np.exp(-t * 8)
+    attack = np.random.uniform(-1, 1, len(t)) * np.exp(-t * 80) * 0.4
+    return ((body + attack) * 1.6).astype(np.float32)
+
+
+def cymbal_sound(decay, seconds=1.8):
+    """Rumore filtrato (solo acuti) + parziali metalliche non armoniche."""
+    t = np.arange(int(SR * seconds)) / SR
+    noise = np.diff(np.random.uniform(-1, 1, len(t) + 1)) * 0.5
+    metal = sum(np.sin(2 * np.pi * f * t) for f in (3140, 4270, 5630, 7210, 8890)) / 5
+    out = (noise + metal * 0.5) * np.exp(-t * decay)
+    out *= np.clip((seconds - t) * 5, 0, 1)
+    return out.astype(np.float32)
+
+
 class Mixer:
     def __init__(self):
-        self.notes = [karplus_strong(f) for f in SCALE]
+        self.notes = ([karplus_strong(f) for f in SCALE]
+                      + [drum_sound(f) for f in DRUM_FREQS]
+                      + [cymbal_sound(d) for d in (2.0, 3.5)])
         self.voices = []  # [indice_nota, posizione]
         self.lock = threading.Lock()
 
@@ -71,6 +97,42 @@ def crosses(p, q, a, b):
     return side(a, b, p) * side(a, b, q) < 0 and side(p, q, a) * side(p, q, b) < 0
 
 
+def shape_from_trace(trace, diagonal):
+    """Riconosce un anello disegnato: tondo = tamburo, schiacciato = piatto."""
+    if len(trace) < 10:
+        return None
+    pts = np.array(trace)
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    w, h = hi - lo
+    if w < 0.09 * diagonal or h < 0.015 * diagonal:
+        return None
+    x, y = pts[:, 0], pts[:, 1]
+    area = 0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+    if np.linalg.norm(pts[0] - pts[-1]) > 0.35 * w or area < 0.45 * w * h:
+        return None  # anello non chiuso o troppo irregolare
+    center, rx = (lo + hi) / 2, w / 2
+    size = w / diagonal
+    if h / w < 0.5:
+        return dict(kind="cymbal", center=center, rx=rx, ry=max(rx * 0.22, 14),
+                    note=CYMBAL + (0 if size > 0.2 else 1), hit=0.0)
+    note = DRUM + (0 if size > 0.25 else 1 if size > 0.16 else 2)
+    ry = rx * 0.35
+    top = center - (0, rx * 0.4)
+    return dict(kind="drum", center=top, rx=rx, ry=ry, note=note, hit=0.0)
+
+
+def strikes(prev, tip, pad):
+    """True se il dito entra dall'alto nella superficie di tamburo o piatto."""
+    if tip[1] - prev[1] < 6:  # serve un movimento verso il basso
+        return False
+    def inside(p):
+        d = (p - pad["center"]) / (pad["rx"], pad["ry"])
+        return d @ d <= 1
+    if inside(prev):
+        return False
+    return any(inside(prev + (tip - prev) * t) for t in np.linspace(0.1, 1, 10))
+
+
 def is_fist(pts):
     wrist = pts[0]
     return all(np.linalg.norm(pts[tip] - wrist) < np.linalg.norm(pts[tip - 2] - wrist)
@@ -87,6 +149,10 @@ class Instrument:
         self.mixer = mixer
         self.strings = []  # dict: a, b, note, hit
         self.preview = None
+        self.pads = []  # tamburi e piatti
+        self.trace = []  # anello che si sta disegnando
+        self.blocked = False  # niente disegno finché non si aprono le dita
+        self.order = []  # per annullare l'ultimo oggetto
         self.tips = []  # posizioni degli indici nel frame precedente
         self.pinching = False
         self.fist_since = None
@@ -94,7 +160,18 @@ class Instrument:
 
     def clear(self):
         self.strings.clear()
+        self.pads.clear()
+        self.order.clear()
+        self.trace = []
         self.preview = None
+
+    def undo(self):
+        while self.order:
+            items, obj = self.order.pop()
+            for i, other in enumerate(items):
+                if other is obj:
+                    del items[i]
+                    return
 
     def update(self, hands, diagonal, now):
         fists = [is_fist(h) for h in hands]
@@ -110,6 +187,8 @@ class Instrument:
                    if not f and pinch_ratio(h) < limit]
         if len(pinched) == 2:
             self.pinching = True
+            self.blocked = True
+            self.trace = []
             self.preview = tuple(sorted(pinched, key=lambda p: p[0]))
             self.tips = []
             return
@@ -121,10 +200,26 @@ class Instrument:
                 if length > 0.08 * diagonal:
                     new = dict(a=a, b=b, note=note_for_length(length, diagonal), hit=0.0)
                     self.strings = self.strings[-(MAX_STRINGS - 1):] + [new]
+                    self.order.append((self.strings, new))
                     self.ready_at = now + 0.6  # evita pizzicate involontarie
             self.preview = None
 
-        tips = [h[8] for h, f in zip(hands, fists) if not f]
+        if len(pinched) == 1:  # una sola mano che pizzica: disegna
+            if not self.blocked:
+                self.trace.append(pinched[0])
+        else:
+            pad = shape_from_trace(self.trace, diagonal)
+            if pad:
+                if len(self.pads) >= MAX_STRINGS:
+                    del self.pads[0]
+                self.pads.append(pad)
+                self.order.append((self.pads, pad))
+                self.ready_at = now + 0.6
+            self.trace = []
+            self.blocked = False
+
+        tips = [h[8] for h, f in zip(hands, fists)
+                if not f and pinch_ratio(h) >= PINCH_OFF]
         for tip in tips:
             if not self.tips or now < self.ready_at:
                 break
@@ -135,9 +230,36 @@ class Instrument:
                 if now - s["hit"] > 0.12 and crosses(prev, tip, s["a"], s["b"]):
                     s["hit"] = now
                     self.mixer.play(s["note"])
+            for pad in self.pads:
+                if now - pad["hit"] > 0.12 and strikes(prev, tip, pad):
+                    pad["hit"] = now
+                    self.mixer.play(pad["note"])
         self.tips = tips
 
     def draw(self, frame, hands, now):
+        for pad in self.pads:
+            age = now - pad["hit"]
+            shake = np.sin(age * 60) * 8 * max(0, 1 - age * 2)
+            c = (pad["center"] + (0, shake)).astype(int)
+            axes = (int(pad["rx"]), int(pad["ry"]))
+            lit = age < 0.2
+            if pad["kind"] == "drum":
+                depth = int(pad["rx"] * 0.8)
+                bottom = (int(c[0]), int(c[1]) + depth)
+                cv2.ellipse(frame, bottom, axes, 0, 0, 180, (60, 60, 220), 3, cv2.LINE_AA)
+                for x in (c[0] - axes[0], c[0] + axes[0]):
+                    cv2.line(frame, (int(x), int(c[1])), (int(x), int(c[1]) + depth),
+                             (60, 60, 220), 3, cv2.LINE_AA)
+                skin = (255, 255, 255) if lit else (190, 210, 230)
+            else:
+                skin = (120, 255, 255) if lit else (40, 190, 230)
+            layer = frame.copy()
+            cv2.ellipse(layer, c.tolist(), axes, 0, 0, 360, skin, -1, cv2.LINE_AA)
+            cv2.addWeighted(layer, 0.45, frame, 0.55, 0, frame)
+            cv2.ellipse(frame, c.tolist(), axes, 0, 0, 360, skin, 2, cv2.LINE_AA)
+        if len(self.trace) > 1:
+            cv2.polylines(frame, [np.array(self.trace).astype(np.int32)], False,
+                          (0, 255, 0), 2, cv2.LINE_AA)
         for s in self.strings:
             a, b = s["a"], s["b"]
             age = now - s["hit"]
@@ -156,7 +278,7 @@ class Instrument:
                      (0, 255, 0), 2, cv2.LINE_AA)
         for h in hands:
             cv2.circle(frame, h[8].astype(int).tolist(), 8, (255, 0, 255), -1)
-        cv2.putText(frame, "Pizzica con 2 mani: crea | indice: suona | pugno 1s / C: cancella | Q: esci",
+        cv2.putText(frame, "2 pizzichi: corda | 1 pizzico: disegna tamburo/piatto | Z: annulla | C/pugno: cancella | Q: esci",
                     (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
 
 
@@ -217,6 +339,8 @@ def main():
                 break
             if key == ord("c"):
                 instrument.clear()
+            if key == ord("z"):
+                instrument.undo()
 
     cap.release()
     cv2.destroyAllWindows()

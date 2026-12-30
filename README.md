@@ -15,5 +15,8 @@ Se si apre la webcam sbagliata: aggiungi `--camera 1`.
 
 - Pizzica (pollice + indice) con entrambe le mani, allontanale e rilascia: nasce una corda (max 6).
 - Attraversa la corda con l'indice: suona. Più è corta, più è acuta.
+- Pizzica con una mano sola e disegna un anello chiuso: tondo = tamburo, schiacciato = piatto. Più è grande, più il suono è grave.
+- Colpisci tamburo o piatto dall'alto con l'indice.
+- Tasto Z: annulla l'ultimo oggetto creato.
 - Pugno per 1 secondo oppure tasto C: cancella tutto.
 - Q o Esc: esci.
